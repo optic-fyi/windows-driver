@@ -63,25 +63,36 @@ use wdk_sys::{
     _WDF_SYNCHRONIZATION_SCOPE, _WDF_TRI_STATE, DRIVER_OBJECT, HANDLE, IO_ERROR_LOG_PACKET,
     KEY_READ, KEY_WRITE, NTSTATUS, OB_CALLBACK_REGISTRATION, OB_OPERATION_HANDLE_CREATE,
     OB_OPERATION_HANDLE_DUPLICATE, OB_OPERATION_REGISTRATION, OB_PRE_OPERATION_INFORMATION,
-    OB_PREOP_CALLBACK_STATUS, PACCESS_TOKEN, PCUNICODE_STRING, PEPROCESS, PETHREAD, PTOKEN_USER,
-    PUNICODE_STRING, PVOID, PsProcessType, PsThreadType, ULONG, UNICODE_STRING, WDF_DRIVER_CONFIG,
+    OB_PREOP_CALLBACK_STATUS, PCUNICODE_STRING, PEPROCESS, PETHREAD, PUNICODE_STRING, PVOID,
+    PsProcessType, PsThreadType, TOKEN_USER, ULONG, UNICODE_STRING, WDF_DRIVER_CONFIG,
     WDF_IO_QUEUE_CONFIG, WDF_NO_HANDLE, WDF_NO_OBJECT_ATTRIBUTES, WDF_OBJECT_ATTRIBUTES,
     WDF_TIMER_CONFIG, WDFDEVICE, WDFDRIVER, WDFKEY, WDFOBJECT, WDFQUEUE, WDFREQUEST, WDFTIMER,
     call_unsafe_wdf_function_binding,
     ntddk::{
         ExFreePool, IoAllocateErrorLogEntry, IoWriteErrorLogEntry, ObRegisterCallbacks,
         ObUnRegisterCallbacks, ObfDereferenceObject, PsGetCurrentProcessId, PsGetProcessId,
-        PsGetThreadProcessId, PsLookupProcessByProcessId, PsReferencePrimaryToken, RtlEqualSid,
-        SeLocateProcessImageName,
+        PsGetThreadProcessId, PsLookupProcessByProcessId, RtlEqualSid, SeLocateProcessImageName,
     },
 };
 
 // Not in the ntddk.h bindgen output wdk-sys generates, so declared here with
-// their wdm.h signatures. All three are ntoskrnl exports.
+// their wdm.h signatures. All are ntoskrnl exports. (`SeTokenGetUser` is
+// declared in ntifs.h but not exported by ntoskrnl.lib, hence the Zw calls.)
 unsafe extern "system" {
-    fn PsGetCurrentProcess() -> PEPROCESS;
     fn PsGetProcessImageFileName(process: PEPROCESS) -> *mut i8;
-    fn SeTokenGetUser(token: PACCESS_TOKEN) -> PTOKEN_USER;
+    fn ZwOpenProcessToken(
+        process_handle: HANDLE,
+        desired_access: u32,
+        token_handle: *mut HANDLE,
+    ) -> NTSTATUS;
+    fn ZwQueryInformationToken(
+        token_handle: HANDLE,
+        token_information_class: u32,
+        token_information: *mut c_void,
+        token_information_length: u32,
+        return_length: *mut u32,
+    ) -> NTSTATUS;
+    fn ZwClose(handle: HANDLE) -> NTSTATUS;
 }
 
 #[global_allocator]
@@ -663,39 +674,55 @@ fn handle_register_pid(request: WDFREQUEST) {
 /// Manager, `wininit`, `csrss`): those callers keep termination rights so
 /// Windows can still stop the service and shut down.
 fn caller_is_system() -> bool {
-    // SAFETY: the callback runs in the caller's context, so the current
-    // process is the caller.
-    let current = unsafe { PsGetCurrentProcess() };
-    // SAFETY: `current` is the caller process; the token reference is
-    // released on every path below.
-    let token = unsafe { PsReferencePrimaryToken(current) };
-    if token.is_null() {
+    // `TOKEN_QUERY` (winnt.h) and `TokenUser` (TOKEN_INFORMATION_CLASS).
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+    // NtCurrentProcess pseudo-handle: the callback runs in the caller's
+    // context, so this opens the caller's own token.
+    let current_process: HANDLE = -1isize as HANDLE;
+    let mut token_handle: HANDLE = core::ptr::null_mut();
+    // SAFETY: `current_process` is the pseudo-handle; `token_handle` is a
+    // valid out pointer.
+    let status = unsafe { ZwOpenProcessToken(current_process, TOKEN_QUERY, &raw mut token_handle) };
+    if !wdk::nt_success(status) || token_handle.is_null() {
         return false;
     }
-    // SAFETY: `token` is a referenced primary token; `SeTokenGetUser` returns
-    // a pointer owned by the token, valid while the reference is held.
-    let user = unsafe { SeTokenGetUser(token) };
-    if user.is_null() {
-        // SAFETY: balances the reference from `PsReferencePrimaryToken`.
-        unsafe {
-            ObfDereferenceObject(token.cast());
-        }
+    // TOKEN_USER plus the SID that follows it fits comfortably in 256 bytes
+    // (SECURITY_MAX_SID_SIZE is 68).
+    let mut buffer = [0u8; 256];
+    let mut returned: u32 = 0;
+    let buffer_len = u32::try_from(buffer.len()).unwrap_or(0);
+    // SAFETY: `token_handle` is open; `buffer` is writable for its full length.
+    let status = unsafe {
+        ZwQueryInformationToken(
+            token_handle,
+            TOKEN_USER_CLASS,
+            buffer.as_mut_ptr().cast(),
+            buffer_len,
+            &raw mut returned,
+        )
+    };
+    // SAFETY: `token_handle` was opened above and is closed exactly once.
+    unsafe {
+        ZwClose(token_handle);
+    }
+    if !wdk::nt_success(status) {
         return false;
     }
-    // SAFETY: `user` points into the token referenced above.
-    let user_sid = unsafe { (*user).User.Sid };
-    // SAFETY: both SIDs are valid: the token-owned one and the static above.
-    let is_system = unsafe {
+    // SAFETY: `buffer` now holds a TOKEN_USER; the SID follows the struct.
+    let token_user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
+    let user_sid = token_user.User.Sid;
+    if user_sid.is_null() {
+        return false;
+    }
+    // SAFETY: both SIDs are valid: the queried one in `buffer` and the static.
+    let equal = unsafe {
         RtlEqualSid(
             user_sid,
             LOCAL_SYSTEM_SID.as_ptr().cast_mut().cast::<c_void>(),
         )
-    } != 0;
-    // SAFETY: balances the reference from `PsReferencePrimaryToken`.
-    unsafe {
-        ObfDereferenceObject(token.cast());
-    }
-    is_system
+    };
+    equal != 0
 }
 
 /// True when `process`'s image name is `optic.exe` (case-insensitive).
