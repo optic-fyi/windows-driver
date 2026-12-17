@@ -61,27 +61,38 @@ use wdk_alloc::WdkAllocator;
 use wdk_sys::{
     _WDF_DRIVER_INIT_FLAGS, _WDF_EXECUTION_LEVEL, _WDF_IO_QUEUE_DISPATCH_TYPE,
     _WDF_SYNCHRONIZATION_SCOPE, _WDF_TRI_STATE, DRIVER_OBJECT, HANDLE, IO_ERROR_LOG_PACKET,
-    KEY_READ, KEY_WRITE, NTSTATUS, OB_CALLBACK_REGISTRATION, OB_OPERATION,
-    OB_OPERATION_HANDLE_CREATE, OB_OPERATION_HANDLE_DUPLICATE, OB_OPERATION_REGISTRATION,
-    OB_PRE_OPERATION_INFORMATION, OB_PREOP_CALLBACK_STATUS, OB_PREOP_SUCCESS, PACCESS_TOKEN,
-    PCUNICODE_STRING, PEPROCESS, PETHREAD, PTOKEN_USER, PUNICODE_STRING, PVOID, PsProcessType,
-    PsThreadType, ULONG, UNICODE_STRING, WDF_DRIVER_CONFIG, WDF_IO_QUEUE_CONFIG, WDF_NO_HANDLE,
-    WDF_NO_OBJECT_ATTRIBUTES, WDF_OBJECT_ATTRIBUTES, WDF_TIMER_CONFIG, WDFDEVICE, WDFDRIVER,
-    WDFKEY, WDFOBJECT, WDFQUEUE, WDFREQUEST, WDFTIMER, call_unsafe_wdf_function_binding,
+    KEY_READ, KEY_WRITE, NTSTATUS, OB_CALLBACK_REGISTRATION, OB_OPERATION_HANDLE_CREATE,
+    OB_OPERATION_HANDLE_DUPLICATE, OB_OPERATION_REGISTRATION, OB_PRE_OPERATION_INFORMATION,
+    OB_PREOP_CALLBACK_STATUS, PCUNICODE_STRING, PEPROCESS, PETHREAD, PUNICODE_STRING, PVOID,
+    PsProcessType, PsThreadType, TOKEN_USER, ULONG, UNICODE_STRING, WDF_DRIVER_CONFIG,
+    WDF_IO_QUEUE_CONFIG, WDF_NO_HANDLE, WDF_NO_OBJECT_ATTRIBUTES, WDF_OBJECT_ATTRIBUTES,
+    WDF_TIMER_CONFIG, WDFDEVICE, WDFDRIVER, WDFKEY, WDFOBJECT, WDFQUEUE, WDFREQUEST, WDFTIMER,
+    call_unsafe_wdf_function_binding,
     ntddk::{
         ExFreePool, IoAllocateErrorLogEntry, IoWriteErrorLogEntry, ObRegisterCallbacks,
         ObUnRegisterCallbacks, ObfDereferenceObject, PsGetCurrentProcessId, PsGetProcessId,
-        PsGetThreadProcessId, PsLookupProcessByProcessId, PsReferencePrimaryToken, RtlEqualSid,
-        SeLocateProcessImageName,
+        PsGetThreadProcessId, PsLookupProcessByProcessId, RtlEqualSid, SeLocateProcessImageName,
     },
 };
 
 // Not in the ntddk.h bindgen output wdk-sys generates, so declared here with
-// their wdm.h signatures. All three are ntoskrnl exports.
-extern "system" {
-    fn PsGetCurrentProcess() -> PEPROCESS;
+// their wdm.h signatures. All are ntoskrnl exports. (`SeTokenGetUser` is
+// declared in ntifs.h but not exported by ntoskrnl.lib, hence the Zw calls.)
+unsafe extern "system" {
     fn PsGetProcessImageFileName(process: PEPROCESS) -> *mut i8;
-    fn SeTokenGetUser(token: PACCESS_TOKEN) -> PTOKEN_USER;
+    fn ZwOpenProcessToken(
+        process_handle: HANDLE,
+        desired_access: u32,
+        token_handle: *mut HANDLE,
+    ) -> NTSTATUS;
+    fn ZwQueryInformationToken(
+        token_handle: HANDLE,
+        token_information_class: u32,
+        token_information: *mut c_void,
+        token_information_length: u32,
+        return_length: *mut u32,
+    ) -> NTSTATUS;
+    fn ZwClose(handle: HANDLE) -> NTSTATUS;
 }
 
 #[global_allocator]
@@ -117,6 +128,9 @@ const STATUS_INVALID_DEVICE_REQUEST: NTSTATUS = -1_073_741_808;
 const STATUS_ACCESS_DENIED: NTSTATUS = -1_073_741_790;
 /// `FILE_DEVICE_SECURE_OPEN`.
 const FILE_DEVICE_SECURE_OPEN: ULONG = 0x0000_0100;
+/// `OB_PREOP_SUCCESS` (wdm.h): the pre-operation callback completed normally.
+/// Not exported by the generated bindings, hence declared here.
+const OB_PREOP_SUCCESS: OB_PREOP_CALLBACK_STATUS = 0;
 
 /// Driver-specific event code logged when the service goes unreachable.
 /// Visible in Event Viewer under the `opticdrv` source.
@@ -479,14 +493,14 @@ static mut OPERATION_REGISTRATIONS: [OB_OPERATION_REGISTRATION; 2] = [
     OB_OPERATION_REGISTRATION {
         ObjectType: core::ptr::null_mut(),
         Operations: 0,
-        PreOperationCallback: None,
-        PostOperationCallback: None,
+        PreOperation: None,
+        PostOperation: None,
     },
     OB_OPERATION_REGISTRATION {
         ObjectType: core::ptr::null_mut(),
         Operations: 0,
-        PreOperationCallback: None,
-        PostOperationCallback: None,
+        PreOperation: None,
+        PostOperation: None,
     },
 ];
 
@@ -496,20 +510,27 @@ static mut OPERATION_REGISTRATIONS: [OB_OPERATION_REGISTRATION; 2] = [
 /// Postcondition on `Ok`: callbacks are live and the handle is stashed for
 /// unregistration at unload.
 fn register_process_protection() -> Result<(), NTSTATUS> {
+    // SAFETY: `PsProcessType` is a kernel-owned static.
+    let process_type = unsafe { PsProcessType };
+    // SAFETY: `PsThreadType` is a kernel-owned static.
+    let thread_type = unsafe { PsThreadType };
     // SAFETY: written once at entry, before `ObRegisterCallbacks`; no
     // callback can run until registration succeeds below.
     unsafe {
         OPERATION_REGISTRATIONS[0] = OB_OPERATION_REGISTRATION {
-            ObjectType: PsProcessType,
+            ObjectType: process_type,
             Operations: OB_OPERATION_HANDLE_CREATE | OB_OPERATION_HANDLE_DUPLICATE,
-            PreOperationCallback: Some(pre_operation),
-            PostOperationCallback: None,
+            PreOperation: Some(pre_operation),
+            PostOperation: None,
         };
+    }
+    // SAFETY: same static, second entry.
+    unsafe {
         OPERATION_REGISTRATIONS[1] = OB_OPERATION_REGISTRATION {
-            ObjectType: PsThreadType,
+            ObjectType: thread_type,
             Operations: OB_OPERATION_HANDLE_CREATE | OB_OPERATION_HANDLE_DUPLICATE,
-            PreOperationCallback: Some(pre_operation),
-            PostOperationCallback: None,
+            PreOperation: Some(pre_operation),
+            PostOperation: None,
         };
     }
     let mut registration = OB_CALLBACK_REGISTRATION {
@@ -539,33 +560,35 @@ fn register_process_protection() -> Result<(), NTSTATUS> {
 /// duration of the call, in the caller's context at `PASSIVE_LEVEL`.
 extern "C" fn pre_operation(
     _context: *mut c_void,
-    operation: OB_OPERATION,
     information: *mut OB_PRE_OPERATION_INFORMATION,
 ) -> OB_PREOP_CALLBACK_STATUS {
     // SAFETY: per the `ObRegisterCallbacks` contract, `information` and its
     // `Parameters` are valid for the duration of this call.
     let info = unsafe { &*information };
+    let operation = info.Operation;
     let registered = PROTECTION.pid();
     if registered == 0 {
         return OB_PREOP_SUCCESS;
     }
-    let (target_pid, target_process, mask) = if info.ObjectType == unsafe { PsProcessType } {
+    // SAFETY: `PsProcessType` is a kernel-owned static.
+    let process_type_ptr = unsafe { PsProcessType };
+    // SAFETY: `process_type_ptr` points at the kernel's process-type variable.
+    let process_type = unsafe { *process_type_ptr };
+    // SAFETY: `PsThreadType` is a kernel-owned static.
+    let thread_type_ptr = unsafe { PsThreadType };
+    // SAFETY: `thread_type_ptr` points at the kernel's thread-type variable.
+    let thread_type = unsafe { *thread_type_ptr };
+    let (target_pid, target_process, mask) = if info.ObjectType == process_type {
+        let process = info.Object as PEPROCESS;
         // SAFETY: `Object` is the process being opened, referenced by the
         // handle operation for the duration of this call.
-        let process = info.Object as PEPROCESS;
-        (
-            handle_to_pid(unsafe { PsGetProcessId(process) }),
-            Some(process),
-            PROCESS_ACCESS_TO_STRIP,
-        )
-    } else if info.ObjectType == unsafe { PsThreadType } {
-        // SAFETY: `Object` is the thread being opened.
+        let pid = handle_to_pid(unsafe { PsGetProcessId(process) });
+        (pid, Some(process), PROCESS_ACCESS_TO_STRIP)
+    } else if info.ObjectType == thread_type {
         let thread = info.Object as PETHREAD;
-        (
-            handle_to_pid(unsafe { PsGetThreadProcessId(thread) }),
-            None,
-            THREAD_ACCESS_TO_STRIP,
-        )
+        // SAFETY: `Object` is the thread being opened.
+        let pid = handle_to_pid(unsafe { PsGetThreadProcessId(thread) });
+        (pid, None, THREAD_ACCESS_TO_STRIP)
     } else {
         return OB_PREOP_SUCCESS;
     };
@@ -579,21 +602,26 @@ extern "C" fn pre_operation(
     if !PROTECTION.is_protected(target_pid, name_matches) {
         return OB_PREOP_SUCCESS;
     }
+    // SAFETY: the callback runs in the caller's context.
+    let current_pid = handle_to_pid(unsafe { PsGetCurrentProcessId() });
+    // SAFETY: `Flags` is the union's plain-data member; bit 0 is `KernelHandle`.
+    let is_kernel_handle = unsafe { info.__bindgen_anon_1.Flags } & 1 != 0;
     let caller = CallerFacts {
-        is_self: handle_to_pid(unsafe { PsGetCurrentProcessId() }) == target_pid,
-        is_kernel_handle: info.KernelHandle != 0,
+        is_self: current_pid == target_pid,
+        is_kernel_handle,
         is_system: caller_is_system(),
     };
     if should_strip(true, caller) {
-        // SAFETY: `Parameters` is valid alongside `information` (above), and
-        // union field access is unsafe by definition.
-        unsafe {
-            let parameters = &mut *info.Parameters;
-            if operation == OB_OPERATION_HANDLE_CREATE {
-                parameters.CreateHandleInformation.DesiredAccess &= !mask;
-            } else if operation == OB_OPERATION_HANDLE_DUPLICATE {
-                parameters.DuplicateHandleInformation.DesiredAccess &= !mask;
-            }
+        // SAFETY: `Parameters` is valid alongside `information` (above).
+        let parameters = unsafe { &mut *info.Parameters };
+        if operation == OB_OPERATION_HANDLE_CREATE {
+            // SAFETY: union field access; `Parameters` valid per contract.
+            let desired = unsafe { parameters.CreateHandleInformation.DesiredAccess };
+            parameters.CreateHandleInformation.DesiredAccess = desired & !mask;
+        } else if operation == OB_OPERATION_HANDLE_DUPLICATE {
+            // SAFETY: union field access; `Parameters` valid per contract.
+            let desired = unsafe { parameters.DuplicateHandleInformation.DesiredAccess };
+            parameters.DuplicateHandleInformation.DesiredAccess = desired & !mask;
         }
     }
     OB_PREOP_SUCCESS
@@ -646,22 +674,55 @@ fn handle_register_pid(request: WDFREQUEST) {
 /// Manager, `wininit`, `csrss`): those callers keep termination rights so
 /// Windows can still stop the service and shut down.
 fn caller_is_system() -> bool {
-    // SAFETY: the callback runs in the caller's context, so the current
-    // process is the caller. The token reference is released on every path.
-    let token = unsafe { PsReferencePrimaryToken(unsafe { PsGetCurrentProcess() }) };
-    if token.is_null() {
+    // `TOKEN_QUERY` (winnt.h) and `TokenUser` (TOKEN_INFORMATION_CLASS).
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+    // NtCurrentProcess pseudo-handle: the callback runs in the caller's
+    // context, so this opens the caller's own token.
+    let current_process: HANDLE = -1isize as HANDLE;
+    let mut token_handle: HANDLE = core::ptr::null_mut();
+    // SAFETY: `current_process` is the pseudo-handle; `token_handle` is a
+    // valid out pointer.
+    let status = unsafe { ZwOpenProcessToken(current_process, TOKEN_QUERY, &raw mut token_handle) };
+    if !wdk::nt_success(status) || token_handle.is_null() {
         return false;
     }
-    // SAFETY: `token` is a referenced primary token; `SeTokenGetUser` returns
-    // a pointer owned by the token, valid while the reference is held.
-    let user = unsafe { SeTokenGetUser(token) };
-    let is_system = !user.is_null()
-        && unsafe { RtlEqualSid((*user).User.Sid, LOCAL_SYSTEM_SID.as_ptr().cast_mut()) } != 0;
-    // SAFETY: balances the reference from `PsReferencePrimaryToken`.
+    // TOKEN_USER plus the SID that follows it fits comfortably in 256 bytes
+    // (SECURITY_MAX_SID_SIZE is 68).
+    let mut buffer = [0u8; 256];
+    let mut returned: u32 = 0;
+    let buffer_len = u32::try_from(buffer.len()).unwrap_or(0);
+    // SAFETY: `token_handle` is open; `buffer` is writable for its full length.
+    let status = unsafe {
+        ZwQueryInformationToken(
+            token_handle,
+            TOKEN_USER_CLASS,
+            buffer.as_mut_ptr().cast(),
+            buffer_len,
+            &raw mut returned,
+        )
+    };
+    // SAFETY: `token_handle` was opened above and is closed exactly once.
     unsafe {
-        ObfDereferenceObject(token.cast());
+        ZwClose(token_handle);
     }
-    is_system
+    if !wdk::nt_success(status) {
+        return false;
+    }
+    // SAFETY: `buffer` now holds a TOKEN_USER; the SID follows the struct.
+    let token_user = unsafe { buffer.as_ptr().cast::<TOKEN_USER>().read_unaligned() };
+    let user_sid = token_user.User.Sid;
+    if user_sid.is_null() {
+        return false;
+    }
+    // SAFETY: both SIDs are valid: the queried one in `buffer` and the static.
+    let equal = unsafe {
+        RtlEqualSid(
+            user_sid,
+            LOCAL_SYSTEM_SID.as_ptr().cast_mut().cast::<c_void>(),
+        )
+    };
+    equal != 0
 }
 
 /// True when `process`'s image name is `optic.exe` (case-insensitive).
@@ -670,24 +731,29 @@ fn caller_is_system() -> bool {
 /// call. The EPROCESS image name is a NUL-terminated ANSI string of at most
 /// 15 bytes, so the terminator check rejects longer names sharing the prefix.
 fn image_name_is_service(process: PEPROCESS) -> bool {
+    const EXPECTED: &[u8] = b"optic.exe";
     // SAFETY: `process` is referenced (see contract); the returned pointer
     // borrows the EPROCESS image-name field.
     let name = unsafe { PsGetProcessImageFileName(process) };
     if name.is_null() {
         return false;
     }
-    const EXPECTED: &[u8] = b"optic.exe";
     for (index, &expected) in EXPECTED.iter().enumerate() {
         // SAFETY: the image-name field is NUL-terminated within its bounds;
         // `index` stays within the expected name's length.
-        let actual = u8::try_from(unsafe { *name.add(index) }).unwrap_or(0);
+        let byte_ptr = unsafe { name.add(index) };
+        // SAFETY: `byte_ptr` points into the NUL-terminated field (above).
+        let actual = u8::try_from(unsafe { *byte_ptr }).unwrap_or(0);
         if actual.to_ascii_lowercase() != expected {
             return false;
         }
     }
     // SAFETY: same NUL-terminated field; the byte after the expected name
     // must be the terminator.
-    unsafe { *name.add(EXPECTED.len()) == 0 }
+    let terminator_ptr = unsafe { name.add(EXPECTED.len()) };
+    // SAFETY: `terminator_ptr` points into the field (above).
+    let terminator = unsafe { *terminator_ptr };
+    terminator == 0
 }
 
 /// True when the process with `pid` is the service image. Used for thread
