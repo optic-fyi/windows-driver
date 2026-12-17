@@ -560,9 +560,13 @@ extern "C" fn pre_operation(
         return OB_PREOP_SUCCESS;
     }
     // SAFETY: `PsProcessType` is a kernel-owned static.
-    let process_type = unsafe { *PsProcessType };
+    let process_type_ptr = unsafe { PsProcessType };
+    // SAFETY: `process_type_ptr` points at the kernel's process-type variable.
+    let process_type = unsafe { *process_type_ptr };
     // SAFETY: `PsThreadType` is a kernel-owned static.
-    let thread_type = unsafe { *PsThreadType };
+    let thread_type_ptr = unsafe { PsThreadType };
+    // SAFETY: `thread_type_ptr` points at the kernel's thread-type variable.
+    let thread_type = unsafe { *thread_type_ptr };
     let (target_pid, target_process, mask) = if info.ObjectType == process_type {
         let process = info.Object as PEPROCESS;
         // SAFETY: `Object` is the process being opened, referenced by the
@@ -602,17 +606,11 @@ extern "C" fn pre_operation(
         if operation == OB_OPERATION_HANDLE_CREATE {
             // SAFETY: union field access; `Parameters` valid per contract.
             let desired = unsafe { parameters.CreateHandleInformation.DesiredAccess };
-            // SAFETY: same field, write-back of the stripped mask.
-            unsafe {
-                parameters.CreateHandleInformation.DesiredAccess = desired & !mask;
-            }
+            parameters.CreateHandleInformation.DesiredAccess = desired & !mask;
         } else if operation == OB_OPERATION_HANDLE_DUPLICATE {
             // SAFETY: union field access; `Parameters` valid per contract.
             let desired = unsafe { parameters.DuplicateHandleInformation.DesiredAccess };
-            // SAFETY: same field, write-back of the stripped mask.
-            unsafe {
-                parameters.DuplicateHandleInformation.DesiredAccess = desired & !mask;
-            }
+            parameters.DuplicateHandleInformation.DesiredAccess = desired & !mask;
         }
     }
     OB_PREOP_SUCCESS
