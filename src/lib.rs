@@ -710,7 +710,7 @@ fn caller_is_system() -> bool {
         return false;
     }
     // SAFETY: `buffer` now holds a TOKEN_USER; the SID follows the struct.
-    let token_user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
+    let token_user = unsafe { buffer.as_ptr().cast::<TOKEN_USER>().read_unaligned() };
     let user_sid = token_user.User.Sid;
     if user_sid.is_null() {
         return false;
