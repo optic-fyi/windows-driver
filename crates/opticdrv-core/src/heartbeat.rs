@@ -81,6 +81,8 @@ impl Heartbeat {
     }
 
     /// Snapshots the supervision state for [`DriverStatus`] replies.
+    /// `protected_pid` is left 0 here: the shell fills it from the protection
+    /// state, which the heartbeat does not own.
     #[must_use]
     pub fn status(&self) -> DriverStatus {
         DriverStatus {
@@ -88,6 +90,7 @@ impl Heartbeat {
             tamper_events: self.tamper_events.load(Ordering::Acquire),
             sequence: self.sequence.load(Ordering::Acquire),
             missed_total: self.missed_total.load(Ordering::Acquire),
+            protected_pid: 0,
         }
     }
 
