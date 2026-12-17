@@ -5,7 +5,8 @@ Optic's Windows kernel driver, written in Rust on KMDF ([windows-drivers-rs](htt
 It loads, creates `\\.\OpticDrv` and supervises the Optic user-mode service over a heartbeat:
 
 - The service calls `DeviceIoControl(IOCTL_OPTIC_HEARTBEAT = 0x226000)` at least every 10 s with no input and a 16 byte output (`HeartbeatReply { sequence: u64, missed: u64 }`, see `crates/opticdrv-core/src/ioctl.rs`).
-- The service queries `DeviceIoControl(IOCTL_OPTIC_DRIVER_STATUS = 0x226004)` for a 24 byte supervision snapshot (`DriverStatus { version: u32, tamper_events: u32, sequence: u64, missed_total: u64 }`).
+- The service queries `DeviceIoControl(IOCTL_OPTIC_DRIVER_STATUS = 0x226004)` for a 28 byte supervision snapshot (`DriverStatus { version: u32, tamper_events: u32, sequence: u64, missed_total: u64, protected_pid: u32 }`, protocol v2).
+- The service registers its PID once with `DeviceIoControl(IOCTL_OPTIC_REGISTER_PID = 0x22A008)` (4 byte input) to arm termination protection (see "Supervision design").
 - A WDF timer fires every 10 s and logs through `DbgPrint` whether a ping arrived (`opticdrv: heartbeat #N: service alive|MISSED`). Three consecutive misses (`MISSED_THRESHOLD`) persist a tamper record to the driver's `Parameters` registry key and write one `opticdrv` event-log entry (event `0x1001`).
 
 ## Layout
@@ -47,7 +48,7 @@ Edit `crates/opticdrv-core/src/ioctl.rs`, update the golden test and this README
 
 ## Supervision design
 
-Threat model: the supervised machine's other users are untrusted, including a user with local administrator rights. Standard users are fully contained (they cannot open the device, stop services, or write the install). Against an administrator the driver provides detection and evidence, not prevention: an administrator can always disable supervision with enough deliberate steps (boot options, offline disk edits), so every such step is recorded instead.
+Threat model: the supervised machine's other users are untrusted, including a user with local administrator rights. Standard users are fully contained (they cannot open the device, stop services, or write the install). Against an administrator the driver provides detection and evidence, not prevention: an administrator can always disable supervision with enough deliberate steps (boot options, offline disk edits), so every such step is recorded instead. One prevention does exist: the service process cannot be terminated from user mode (see below) — an administrator can still stop the driver or the service through the SCM, which is recorded, but cannot simply kill the service process.
 
 How the pieces fit:
 
@@ -55,10 +56,10 @@ How the pieces fit:
 - **One outage, one record.** The threshold action fires exactly once per outage (the third consecutive miss), so a long outage writes one registry value and one event-log entry, not a stream. The persisted `TamperEvents` counter survives reboots and is reloaded at startup, so post-reboot status reports stay truthful.
 - **Best-effort reporting, never a crash.** Registry and event-log writes can fail (resource pressure, key ACLs); they log via `DbgPrint` and move on. A watchdog must never take the machine down.
 - **Recovery lives in user mode, not here.** The driver records and reports; restarting and repairing the service is the installer's scheduled repair task (it runs `optic.exe --repair` every 5 minutes as SYSTEM). A kernel driver has no supported API to start a service, and reaching for one would be exactly the kind of fragile kernel trick this codebase avoids.
+- **Termination protection.** The service registers its PID once (`IOCTL_OPTIC_REGISTER_PID`, protocol v2); object callbacks (`ObRegisterCallbacks`, altitude `1000`) then strip `PROCESS_TERMINATE`/`PROCESS_SUSPEND_RESUME` (and `THREAD_TERMINATE`) from user-mode handles to that process. Kernel handles, `LocalSystem` callers (the SCM stopping or force-killing a hung service, system shutdown) and the service itself keep their rights, so Windows can still shut the service down. The PID is re-checked against the `optic.exe` image name on every callback, so a reused PID after service exit is not protected. Registration is best-effort: if it fails, heartbeat supervision still runs.
 
 Deliberate non-goals (revisit with care, each needs its own design review):
 
-- Process-handle filtering (`ObRegisterCallbacks`) to block termination of the service process. Powerful, but a bug here destabilizes the whole machine; the current detect-and-repair loop is preferred until it proves insufficient.
 - Refusing driver unload. Non-PnP drivers are stopped through the SCM like any service; an administrator stopping the driver is recorded (the next repair run reinstalls and restarts it, and the gap shows in the tamper record).
 - Earlier load (`SERVICE_SYSTEM_START`). The driver currently starts automatically with the system services; boot-start would cover the pre-logon window but raises the cost of every bug.
 

@@ -12,7 +12,7 @@
 
 use opticdrv_core::ioctl::{
     DriverStatus, HeartbeatReply, IOCTL_OPTIC_DRIVER_STATUS, IOCTL_OPTIC_HEARTBEAT,
-    OPTIC_PROTOCOL_VERSION,
+    IOCTL_OPTIC_REGISTER_PID, OPTIC_PROTOCOL_VERSION, RegisterPidRequest,
 };
 
 // If this fails: the heartbeat IOCTL number changed and deployed services get
@@ -26,6 +26,12 @@ fn heartbeat_ioctl_number_is_stable() {
 #[test]
 fn status_ioctl_number_is_stable() {
     assert_eq!(IOCTL_OPTIC_DRIVER_STATUS, 0x0022_6004);
+}
+// If this fails: the register-PID IOCTL number changed; the service's
+// protection registration is rejected and termination protection never arms.
+#[test]
+fn register_pid_ioctl_number_is_stable() {
+    assert_eq!(IOCTL_OPTIC_REGISTER_PID, 0x0022_A008);
 }
 
 // If this fails: the reply layout changed and the service reads garbage.
@@ -48,10 +54,21 @@ fn status_golden_bytes() {
         tamper_events: 2,
         sequence: 100,
         missed_total: 5,
+        protected_pid: 4242,
     };
-    let golden: [u8; 24] = [
-        1, 0, 0, 0, 2, 0, 0, 0, 100, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0,
+    let golden: [u8; 28] = [
+        2, 0, 0, 0, 2, 0, 0, 0, 100, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0x92, 0x10, 0, 0,
     ];
     assert_eq!(status.to_bytes(), golden);
     assert_eq!(DriverStatus::from_bytes(&golden), Ok(status));
+}
+
+// If this fails: the register-PID request layout changed and the driver
+// registers the wrong PID for protection.
+#[test]
+fn register_pid_golden_bytes() {
+    let request = RegisterPidRequest { pid: 4242 };
+    let golden: [u8; 4] = [0x92, 0x10, 0, 0];
+    assert_eq!(request.to_bytes(), golden);
+    assert_eq!(RegisterPidRequest::from_bytes(&golden), Ok(request));
 }

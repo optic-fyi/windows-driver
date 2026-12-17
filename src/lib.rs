@@ -15,10 +15,16 @@
 //! * the service pings [`IOCTL_OPTIC_HEARTBEAT`][hb] at least every 10 s and
 //!   queries [`IOCTL_OPTIC_DRIVER_STATUS`][st] for supervision counters;
 //! * a periodic WDF timer fires every 10 s; three consecutive misses persist
-//!   a tamper record and write an event-log entry.
+//!   a tamper record and write an event-log entry;
+//! * the service registers its PID ([`IOCTL_OPTIC_REGISTER_PID`][rp]) and the
+//!   driver strips termination rights from user-mode handles to it, so the
+//!   service cannot be killed from user mode while SCM stop and system
+//!   shutdown (kernel handles, `LocalSystem` callers) still work.
 //!
 //! [hb]: opticdrv_core::ioctl::IOCTL_OPTIC_HEARTBEAT
 //! [st]: opticdrv_core::ioctl::IOCTL_OPTIC_DRIVER_STATUS
+//! [rp]: opticdrv_core::ioctl::IOCTL_OPTIC_REGISTER_PID
+//!
 //!
 //! Only the service may talk to the device: the device ACL admits
 //! `LocalSystem` and Administrators, and every request is additionally
@@ -34,13 +40,20 @@ extern crate alloc;
 extern crate wdk_panic;
 
 use core::{
+    ffi::c_void,
     mem::size_of,
     sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
 };
 
 use opticdrv_core::{
     heartbeat::{Heartbeat, Tick},
-    ioctl::{HEARTBEAT_INTERVAL_MS, IOCTL_OPTIC_DRIVER_STATUS, IOCTL_OPTIC_HEARTBEAT},
+    ioctl::{
+        HEARTBEAT_INTERVAL_MS, IOCTL_OPTIC_DRIVER_STATUS, IOCTL_OPTIC_HEARTBEAT,
+        IOCTL_OPTIC_REGISTER_PID, RegisterPidRequest,
+    },
+    protect::{
+        CallerFacts, PROCESS_ACCESS_TO_STRIP, Protection, THREAD_ACCESS_TO_STRIP, should_strip,
+    },
     wide::ascii_to_utf16,
 };
 use wdk::println;
@@ -48,21 +61,46 @@ use wdk_alloc::WdkAllocator;
 use wdk_sys::{
     _WDF_DRIVER_INIT_FLAGS, _WDF_EXECUTION_LEVEL, _WDF_IO_QUEUE_DISPATCH_TYPE,
     _WDF_SYNCHRONIZATION_SCOPE, _WDF_TRI_STATE, DRIVER_OBJECT, HANDLE, IO_ERROR_LOG_PACKET,
-    KEY_READ, KEY_WRITE, NTSTATUS, PCUNICODE_STRING, PEPROCESS, PUNICODE_STRING, PVOID, ULONG,
-    UNICODE_STRING, WDF_DRIVER_CONFIG, WDF_IO_QUEUE_CONFIG, WDF_NO_HANDLE,
+    KEY_READ, KEY_WRITE, NTSTATUS, OB_CALLBACK_REGISTRATION, OB_OPERATION,
+    OB_OPERATION_HANDLE_CREATE, OB_OPERATION_HANDLE_DUPLICATE, OB_OPERATION_REGISTRATION,
+    OB_PRE_OPERATION_INFORMATION, OB_PREOP_CALLBACK_STATUS, OB_PREOP_SUCCESS, PACCESS_TOKEN,
+    PCUNICODE_STRING, PEPROCESS, PETHREAD, PTOKEN_USER, PUNICODE_STRING, PVOID, PsProcessType,
+    PsThreadType, ULONG, UNICODE_STRING, WDF_DRIVER_CONFIG, WDF_IO_QUEUE_CONFIG, WDF_NO_HANDLE,
     WDF_NO_OBJECT_ATTRIBUTES, WDF_OBJECT_ATTRIBUTES, WDF_TIMER_CONFIG, WDFDEVICE, WDFDRIVER,
     WDFKEY, WDFOBJECT, WDFQUEUE, WDFREQUEST, WDFTIMER, call_unsafe_wdf_function_binding,
     ntddk::{
-        ExFreePool, IoAllocateErrorLogEntry, IoWriteErrorLogEntry, ObfDereferenceObject,
-        PsLookupProcessByProcessId, SeLocateProcessImageName,
+        ExFreePool, IoAllocateErrorLogEntry, IoWriteErrorLogEntry, ObRegisterCallbacks,
+        ObUnRegisterCallbacks, ObfDereferenceObject, PsGetCurrentProcessId, PsGetProcessId,
+        PsGetThreadProcessId, PsLookupProcessByProcessId, PsReferencePrimaryToken, RtlEqualSid,
+        SeLocateProcessImageName,
     },
 };
+
+// Not in the ntddk.h bindgen output wdk-sys generates, so declared here with
+// their wdm.h signatures. All three are ntoskrnl exports.
+extern "system" {
+    fn PsGetCurrentProcess() -> PEPROCESS;
+    fn PsGetProcessImageFileName(process: PEPROCESS) -> *mut i8;
+    fn SeTokenGetUser(token: PACCESS_TOKEN) -> PTOKEN_USER;
+}
 
 #[global_allocator]
 static GLOBAL_ALLOCATOR: WdkAllocator = WdkAllocator;
 
 /// Shared by the IOCTL path and the watchdog timer.
 static HEARTBEAT: Heartbeat = Heartbeat::new();
+
+/// Termination-protection state: the service PID registered over IOCTL.
+static PROTECTION: Protection = Protection::new();
+
+/// Handle from `ObRegisterCallbacks`, for unregistration at unload. Written
+/// once at entry; null when registration failed or after unload.
+static OB_REGISTRATION_HANDLE: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+
+/// `S-1-5-18` (`LocalSystem`) as three little-endian words: revision 1,
+/// sub-authority count 1, authority 5 (NT), RID 18. Compared against the
+/// caller's token user SID with `RtlEqualSid`.
+static LOCAL_SYSTEM_SID: [u32; 3] = [0x0000_0101, 0x0500_0000, 18];
 
 /// The `DRIVER_OBJECT` from entry, for error-log entries. Written once at
 /// entry, before any IOCTL or timer can run; valid for driver lifetime.
@@ -101,6 +139,9 @@ wide!(SYMLINK_NAME, "\\DosDevices\\OpticDrv");
 wide!(REG_TAMPER_EVENTS, "TamperEvents");
 // SYSTEM and Administrators only: the service runs as LocalSystem.
 wide!(DEVICE_SDDL, "D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+// Altitude for the object callbacks. Unique to this driver; ordering has no
+// meaning for `ObRegisterCallbacks` (unlike minifilters).
+wide!(OB_ALTITUDE, "1000");
 
 /// Borrows a static UTF-16 buffer as a `UNICODE_STRING`.
 ///
@@ -150,8 +191,18 @@ fn passive_object_attributes() -> WDF_OBJECT_ATTRIBUTES {
 }
 
 /// Driver unload callback. Required by WDF for non-PnP drivers; WDF deletes the
-/// control device and timer itself, so there is nothing to release here.
+/// control device and timer itself. The object callbacks are unregistered
+/// here, before unload completes, so no callback can fire into a dead driver.
 extern "C" fn evt_driver_unload(_driver: WDFDRIVER) {
+    let handle = OB_REGISTRATION_HANDLE.swap(core::ptr::null_mut(), Ordering::AcqRel);
+    if !handle.is_null() {
+        // SAFETY: `handle` came from `ObRegisterCallbacks` at entry and is
+        // unregistered exactly once (the swap clears the stash).
+        unsafe {
+            ObUnRegisterCallbacks(handle);
+        }
+    }
+    PROTECTION.register(0);
     println!("opticdrv: unloaded");
 }
 
@@ -194,6 +245,12 @@ pub unsafe extern "system" fn driver_entry(
         return status;
     }
     WDF_DRIVER_HANDLE.store(wdf_driver as usize, Ordering::Release);
+
+    // Best-effort: without callbacks the heartbeat supervision still runs,
+    // and the service simply stays killable until the next driver load.
+    if let Err(status) = register_process_protection() {
+        println!("opticdrv: process protection registration failed: {status:#x}");
+    }
 
     // Best-effort: a missing key just means no outage was ever recorded.
     HEARTBEAT.seed_tamper_events(read_tamper_events(wdf_driver));
@@ -379,7 +436,11 @@ extern "C" fn evt_io_device_control(
     if io_control_code == IOCTL_OPTIC_HEARTBEAT {
         complete_with_bytes(request, &HEARTBEAT.record_ping().to_bytes());
     } else if io_control_code == IOCTL_OPTIC_DRIVER_STATUS {
-        complete_with_bytes(request, &HEARTBEAT.status().to_bytes());
+        let mut status = HEARTBEAT.status();
+        status.protected_pid = PROTECTION.pid();
+        complete_with_bytes(request, &status.to_bytes());
+    } else if io_control_code == IOCTL_OPTIC_REGISTER_PID {
+        handle_register_pid(request);
     } else {
         complete(request, STATUS_INVALID_DEVICE_REQUEST, 0);
     }
@@ -410,6 +471,246 @@ fn complete_with_bytes(request: WDFREQUEST, bytes: &[u8]) {
         core::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.cast::<u8>(), bytes.len());
     }
     complete(request, STATUS_SUCCESS, bytes.len() as u64);
+}
+
+/// Operation registrations handed to `ObRegisterCallbacks`. Written once at
+/// entry, before registration; the kernel reads it for the driver lifetime.
+static mut OPERATION_REGISTRATIONS: [OB_OPERATION_REGISTRATION; 2] = [
+    OB_OPERATION_REGISTRATION {
+        ObjectType: core::ptr::null_mut(),
+        Operations: 0,
+        PreOperationCallback: None,
+        PostOperationCallback: None,
+    },
+    OB_OPERATION_REGISTRATION {
+        ObjectType: core::ptr::null_mut(),
+        Operations: 0,
+        PreOperationCallback: None,
+        PostOperationCallback: None,
+    },
+];
+
+/// Registers the object callbacks that strip termination rights from
+/// user-mode handles to the protected service process.
+///
+/// Postcondition on `Ok`: callbacks are live and the handle is stashed for
+/// unregistration at unload.
+fn register_process_protection() -> Result<(), NTSTATUS> {
+    // SAFETY: written once at entry, before `ObRegisterCallbacks`; no
+    // callback can run until registration succeeds below.
+    unsafe {
+        OPERATION_REGISTRATIONS[0] = OB_OPERATION_REGISTRATION {
+            ObjectType: PsProcessType,
+            Operations: OB_OPERATION_HANDLE_CREATE | OB_OPERATION_HANDLE_DUPLICATE,
+            PreOperationCallback: Some(pre_operation),
+            PostOperationCallback: None,
+        };
+        OPERATION_REGISTRATIONS[1] = OB_OPERATION_REGISTRATION {
+            ObjectType: PsThreadType,
+            Operations: OB_OPERATION_HANDLE_CREATE | OB_OPERATION_HANDLE_DUPLICATE,
+            PreOperationCallback: Some(pre_operation),
+            PostOperationCallback: None,
+        };
+    }
+    let mut registration = OB_CALLBACK_REGISTRATION {
+        // OB_FLT_REGISTRATION_VERSION.
+        Version: 0x0100,
+        OperationRegistrationCount: 2,
+        Altitude: unicode_string(&OB_ALTITUDE),
+        RegistrationContext: core::ptr::null_mut(),
+        OperationRegistration: core::ptr::addr_of_mut!(OPERATION_REGISTRATIONS).cast(),
+    };
+    let mut handle: PVOID = core::ptr::null_mut();
+    // SAFETY: `registration` is fully initialised; the operations array is a
+    // static that outlives the registration; `handle` is a valid out pointer.
+    let status = unsafe { ObRegisterCallbacks(&raw mut registration, &raw mut handle) };
+    check(status)?;
+    OB_REGISTRATION_HANDLE.store(handle, Ordering::Release);
+    Ok(())
+}
+
+/// Object pre-operation callback: strips termination rights from user-mode
+/// handles to the protected process. Kernel handles, `LocalSystem` callers
+/// (SCM stop, system shutdown) and the protected process itself keep their
+/// rights; see [`should_strip`].
+///
+/// # Safety
+/// Called by the object manager with a valid `information` pointer for the
+/// duration of the call, in the caller's context at `PASSIVE_LEVEL`.
+extern "C" fn pre_operation(
+    _context: *mut c_void,
+    operation: OB_OPERATION,
+    information: *mut OB_PRE_OPERATION_INFORMATION,
+) -> OB_PREOP_CALLBACK_STATUS {
+    // SAFETY: per the `ObRegisterCallbacks` contract, `information` and its
+    // `Parameters` are valid for the duration of this call.
+    let info = unsafe { &*information };
+    let registered = PROTECTION.pid();
+    if registered == 0 {
+        return OB_PREOP_SUCCESS;
+    }
+    let (target_pid, target_process, mask) = if info.ObjectType == unsafe { PsProcessType } {
+        // SAFETY: `Object` is the process being opened, referenced by the
+        // handle operation for the duration of this call.
+        let process = info.Object as PEPROCESS;
+        (
+            handle_to_pid(unsafe { PsGetProcessId(process) }),
+            Some(process),
+            PROCESS_ACCESS_TO_STRIP,
+        )
+    } else if info.ObjectType == unsafe { PsThreadType } {
+        // SAFETY: `Object` is the thread being opened.
+        let thread = info.Object as PETHREAD;
+        (
+            handle_to_pid(unsafe { PsGetThreadProcessId(thread) }),
+            None,
+            THREAD_ACCESS_TO_STRIP,
+        )
+    } else {
+        return OB_PREOP_SUCCESS;
+    };
+    if target_pid != registered {
+        return OB_PREOP_SUCCESS;
+    }
+    let name_matches = match target_process {
+        Some(process) => image_name_is_service(process),
+        None => thread_process_image_is_service(target_pid),
+    };
+    if !PROTECTION.is_protected(target_pid, name_matches) {
+        return OB_PREOP_SUCCESS;
+    }
+    let caller = CallerFacts {
+        is_self: handle_to_pid(unsafe { PsGetCurrentProcessId() }) == target_pid,
+        is_kernel_handle: info.KernelHandle != 0,
+        is_system: caller_is_system(),
+    };
+    if should_strip(true, caller) {
+        // SAFETY: `Parameters` is valid alongside `information` (above), and
+        // union field access is unsafe by definition.
+        unsafe {
+            let parameters = &mut *info.Parameters;
+            if operation == OB_OPERATION_HANDLE_CREATE {
+                parameters.CreateHandleInformation.DesiredAccess &= !mask;
+            } else if operation == OB_OPERATION_HANDLE_DUPLICATE {
+                parameters.DuplicateHandleInformation.DesiredAccess &= !mask;
+            }
+        }
+    }
+    OB_PREOP_SUCCESS
+}
+
+/// Handles [`IOCTL_OPTIC_REGISTER_PID`]: records the caller's PID as the
+/// protected process. The caller was already verified as the installed
+/// service; the supplied PID must also be the caller's own, so a compromised
+/// service cannot protect (or frame) another process.
+fn handle_register_pid(request: WDFREQUEST) {
+    let mut buffer: PVOID = core::ptr::null_mut();
+    // SAFETY: `request` is a live request owned by this callback; the out
+    // pointers are valid and the optional length pointer is null.
+    let status = unsafe {
+        call_unsafe_wdf_function_binding!(
+            WdfRequestRetrieveInputBuffer,
+            request,
+            RegisterPidRequest::WIRE_SIZE,
+            &raw mut buffer,
+            core::ptr::null_mut::<usize>(),
+        )
+    };
+    if !wdk::nt_success(status) {
+        complete(request, status, 0);
+        return;
+    }
+    if buffer.is_null() {
+        complete(request, STATUS_INVALID_DEVICE_REQUEST, 0);
+        return;
+    }
+    // SAFETY: WDF guarantees at least `WIRE_SIZE` readable bytes at `buffer`.
+    let bytes =
+        unsafe { core::slice::from_raw_parts(buffer.cast::<u8>(), RegisterPidRequest::WIRE_SIZE) };
+    let Ok(parsed) = RegisterPidRequest::from_bytes(bytes) else {
+        complete(request, STATUS_INVALID_DEVICE_REQUEST, 0);
+        return;
+    };
+    // SAFETY: `request` is a live request owned by this callback.
+    let requestor: u32 =
+        unsafe { call_unsafe_wdf_function_binding!(WdfRequestGetRequestorProcessId, request) };
+    if parsed.pid == 0 || parsed.pid != requestor {
+        complete(request, STATUS_ACCESS_DENIED, 0);
+        return;
+    }
+    PROTECTION.register(parsed.pid);
+    complete(request, STATUS_SUCCESS, 0);
+}
+
+/// True when the calling process runs as `LocalSystem` (the Service Control
+/// Manager, `wininit`, `csrss`): those callers keep termination rights so
+/// Windows can still stop the service and shut down.
+fn caller_is_system() -> bool {
+    // SAFETY: the callback runs in the caller's context, so the current
+    // process is the caller. The token reference is released on every path.
+    let token = unsafe { PsReferencePrimaryToken(unsafe { PsGetCurrentProcess() }) };
+    if token.is_null() {
+        return false;
+    }
+    // SAFETY: `token` is a referenced primary token; `SeTokenGetUser` returns
+    // a pointer owned by the token, valid while the reference is held.
+    let user = unsafe { SeTokenGetUser(token) };
+    let is_system = !user.is_null()
+        && unsafe { RtlEqualSid((*user).User.Sid, LOCAL_SYSTEM_SID.as_ptr().cast_mut()) } != 0;
+    // SAFETY: balances the reference from `PsReferencePrimaryToken`.
+    unsafe {
+        ObfDereferenceObject(token.cast());
+    }
+    is_system
+}
+
+/// True when `process`'s image name is `optic.exe` (case-insensitive).
+///
+/// Contract: `process` is referenced by the caller for the duration of the
+/// call. The EPROCESS image name is a NUL-terminated ANSI string of at most
+/// 15 bytes, so the terminator check rejects longer names sharing the prefix.
+fn image_name_is_service(process: PEPROCESS) -> bool {
+    // SAFETY: `process` is referenced (see contract); the returned pointer
+    // borrows the EPROCESS image-name field.
+    let name = unsafe { PsGetProcessImageFileName(process) };
+    if name.is_null() {
+        return false;
+    }
+    const EXPECTED: &[u8] = b"optic.exe";
+    for (index, &expected) in EXPECTED.iter().enumerate() {
+        // SAFETY: the image-name field is NUL-terminated within its bounds;
+        // `index` stays within the expected name's length.
+        let actual = u8::try_from(unsafe { *name.add(index) }).unwrap_or(0);
+        if actual.to_ascii_lowercase() != expected {
+            return false;
+        }
+    }
+    // SAFETY: same NUL-terminated field; the byte after the expected name
+    // must be the terminator.
+    unsafe { *name.add(EXPECTED.len()) == 0 }
+}
+
+/// True when the process with `pid` is the service image. Used for thread
+/// objects, whose owning process must be looked up by PID.
+fn thread_process_image_is_service(pid: u32) -> bool {
+    let mut process: PEPROCESS = core::ptr::null_mut();
+    let pid_handle: HANDLE = pid as HANDLE;
+    // SAFETY: on success we own one reference, released below.
+    let status = unsafe { PsLookupProcessByProcessId(pid_handle, &raw mut process) };
+    if !wdk::nt_success(status) || process.is_null() {
+        return false;
+    }
+    let matches = image_name_is_service(process);
+    // SAFETY: balances the reference from `PsLookupProcessByProcessId`.
+    unsafe {
+        ObfDereferenceObject(process.cast());
+    }
+    matches
+}
+
+/// Converts a process/thread `HANDLE` (really a PID) to `u32`; 0 on overflow.
+fn handle_to_pid(handle: HANDLE) -> u32 {
+    u32::try_from(handle as usize).unwrap_or(0)
 }
 
 /// True only when the request comes from the installed Optic service: the

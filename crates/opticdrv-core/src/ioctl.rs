@@ -25,6 +25,8 @@ pub const FILE_DEVICE_OPTIC: u32 = 0x22;
 const METHOD_BUFFERED: u32 = 0;
 /// `FILE_READ_ACCESS`.
 const FILE_READ_ACCESS: u32 = 1;
+/// `FILE_WRITE_ACCESS`.
+const FILE_WRITE_ACCESS: u32 = 2;
 
 /// How often the driver expects a heartbeat from the service, in milliseconds.
 pub const HEARTBEAT_INTERVAL_MS: u32 = 10_000;
@@ -49,9 +51,14 @@ pub const IOCTL_OPTIC_HEARTBEAT: u32 =
 pub const IOCTL_OPTIC_DRIVER_STATUS: u32 =
     ctl_code(FILE_DEVICE_OPTIC, 0x801, METHOD_BUFFERED, FILE_READ_ACCESS);
 
+/// Service -> driver protection registration. Input: one [`RegisterPidRequest`]
+/// carrying the service's own PID. No output.
+pub const IOCTL_OPTIC_REGISTER_PID: u32 =
+    ctl_code(FILE_DEVICE_OPTIC, 0x802, METHOD_BUFFERED, FILE_WRITE_ACCESS);
+
 /// Protocol version spoken by this driver. It rides in every [`DriverStatus`];
 /// the service must log (and distrust the counters of) any other version.
-pub const OPTIC_PROTOCOL_VERSION: u32 = 1;
+pub const OPTIC_PROTOCOL_VERSION: u32 = 2;
 
 /// Reply to [`IOCTL_OPTIC_HEARTBEAT`].
 ///
@@ -69,7 +76,8 @@ pub struct HeartbeatReply {
 ///
 /// Wire format ([`DriverStatus::WIRE_SIZE`] bytes, little-endian):
 /// `version: u32` at offset 0, `tamper_events: u32` at offset 4,
-/// `sequence: u64` at offset 8, `missed_total: u64` at offset 16.
+/// `sequence: u64` at offset 8, `missed_total: u64` at offset 16,
+/// `protected_pid: u32` at offset 24.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DriverStatus {
     /// [`OPTIC_PROTOCOL_VERSION`] of the answering driver.
@@ -80,6 +88,18 @@ pub struct DriverStatus {
     pub sequence: u64,
     /// Total ticks since load in which no ping arrived.
     pub missed_total: u64,
+    /// PID currently registered for termination protection, or 0 when none.
+    pub protected_pid: u32,
+}
+
+/// Request to register the service PID for termination protection.
+///
+/// Wire format ([`RegisterPidRequest::WIRE_SIZE`] bytes, little-endian):
+/// `pid: u32` at offset 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegisterPidRequest {
+    /// The service's own process ID.
+    pub pid: u32,
 }
 
 /// A buffer whose length does not match the expected wire size.
@@ -134,7 +154,7 @@ impl HeartbeatReply {
 
 impl DriverStatus {
     /// Size of the encoded status in bytes.
-    pub const WIRE_SIZE: usize = 24;
+    pub const WIRE_SIZE: usize = 28;
 
     /// Encodes the status in its wire format.
     #[must_use]
@@ -143,7 +163,8 @@ impl DriverStatus {
         out[..4].copy_from_slice(&self.version.to_le_bytes());
         out[4..8].copy_from_slice(&self.tamper_events.to_le_bytes());
         out[8..16].copy_from_slice(&self.sequence.to_le_bytes());
-        out[16..].copy_from_slice(&self.missed_total.to_le_bytes());
+        out[16..24].copy_from_slice(&self.missed_total.to_le_bytes());
+        out[24..].copy_from_slice(&self.protected_pid.to_le_bytes());
         out
     }
 
@@ -160,6 +181,31 @@ impl DriverStatus {
             tamper_events: le_u32(bytes, 4),
             sequence: le_u64(bytes, 8),
             missed_total: le_u64(bytes, 16),
+            protected_pid: le_u32(bytes, 24),
+        })
+    }
+}
+
+impl RegisterPidRequest {
+    /// Size of the encoded request in bytes.
+    pub const WIRE_SIZE: usize = 4;
+
+    /// Encodes the request in its wire format.
+    #[must_use]
+    pub fn to_bytes(self) -> [u8; Self::WIRE_SIZE] {
+        self.pid.to_le_bytes()
+    }
+
+    /// Decodes a request.
+    ///
+    /// # Errors
+    /// [`WrongLength`] unless `bytes.len() == WIRE_SIZE`.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, WrongLength> {
+        let bytes: &[u8; Self::WIRE_SIZE] = bytes.try_into().map_err(|_| WrongLength {
+            actual: bytes.len(),
+        })?;
+        Ok(Self {
+            pid: le_u32(bytes, 0),
         })
     }
 }
@@ -181,6 +227,14 @@ mod tests {
     fn status_code_matches_ctl_code_macro() {
         // CTL_CODE(0x22, 0x801, METHOD_BUFFERED, FILE_READ_ACCESS)
         assert_eq!(IOCTL_OPTIC_DRIVER_STATUS, 0x0022_6004);
+    }
+
+    // If this fails: the register-PID IOCTL no longer matches what the service
+    // sends, so termination protection is never armed.
+    #[test]
+    fn register_pid_code_matches_ctl_code_macro() {
+        // CTL_CODE(0x22, 0x802, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+        assert_eq!(IOCTL_OPTIC_REGISTER_PID, 0x0022_A008);
     }
 
     // If this fails: an out-of-range function number silently corrupts the access bits.
@@ -217,24 +271,44 @@ mod tests {
     #[test]
     fn status_encodes_fields_in_order() {
         let bytes = DriverStatus {
-            version: 1,
+            version: 2,
             tamper_events: 2,
             sequence: 3,
             missed_total: 4,
+            protected_pid: 5,
         }
         .to_bytes();
-        assert_eq!(bytes[..4], [1, 0, 0, 0]);
+        assert_eq!(bytes[..4], [2, 0, 0, 0]);
         assert_eq!(bytes[4..8], [2, 0, 0, 0]);
         assert_eq!(bytes[8..16], [3, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(bytes[16..], [4, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(bytes[16..24], [4, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(bytes[24..], [5, 0, 0, 0]);
     }
 
     // If this fails: malformed status buffers are accepted as valid.
     #[test]
     fn status_from_bytes_rejects_wrong_lengths() {
-        for len in [0, 16, 23, 25] {
+        for len in [0, 16, 24, 27, 29] {
             assert_eq!(
-                DriverStatus::from_bytes(&[0u8; 32][..len]),
+                DriverStatus::from_bytes(&[0u8; 29][..len]),
+                Err(WrongLength { actual: len })
+            );
+        }
+    }
+
+    // If this fails: the registered PID does not survive the wire, so the
+    // driver protects the wrong process (or none).
+    #[test]
+    fn register_pid_request_roundtrips_and_rejects_wrong_lengths() {
+        let request = RegisterPidRequest { pid: 4242 };
+        assert_eq!(request.to_bytes(), [0x92, 0x10, 0, 0]);
+        assert_eq!(
+            RegisterPidRequest::from_bytes(&request.to_bytes()),
+            Ok(request)
+        );
+        for len in [0, 3, 5] {
+            assert_eq!(
+                RegisterPidRequest::from_bytes(&[0u8; 5][..len]),
                 Err(WrongLength { actual: len })
             );
         }
@@ -260,6 +334,7 @@ mod tests {
             tamper_events: u32::MAX,
             sequence: u64::MAX,
             missed_total: u64::MAX,
+            protected_pid: u32::MAX,
         };
         assert_eq!(DriverStatus::from_bytes(&status.to_bytes()), Ok(status));
     }

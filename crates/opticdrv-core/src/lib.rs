@@ -16,4 +16,5 @@
 
 pub mod heartbeat;
 pub mod ioctl;
+pub mod protect;
 pub mod wide;
