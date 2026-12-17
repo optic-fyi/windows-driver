@@ -61,13 +61,13 @@ use wdk_alloc::WdkAllocator;
 use wdk_sys::{
     _WDF_DRIVER_INIT_FLAGS, _WDF_EXECUTION_LEVEL, _WDF_IO_QUEUE_DISPATCH_TYPE,
     _WDF_SYNCHRONIZATION_SCOPE, _WDF_TRI_STATE, DRIVER_OBJECT, HANDLE, IO_ERROR_LOG_PACKET,
-    KEY_READ, KEY_WRITE, NTSTATUS, OB_CALLBACK_REGISTRATION, OB_OPERATION,
-    OB_OPERATION_HANDLE_CREATE, OB_OPERATION_HANDLE_DUPLICATE, OB_OPERATION_REGISTRATION,
-    OB_PRE_OPERATION_INFORMATION, OB_PREOP_CALLBACK_STATUS, PACCESS_TOKEN, PCUNICODE_STRING,
-    PEPROCESS, PETHREAD, PTOKEN_USER, PUNICODE_STRING, PVOID, PsProcessType, PsThreadType, ULONG,
-    UNICODE_STRING, WDF_DRIVER_CONFIG, WDF_IO_QUEUE_CONFIG, WDF_NO_HANDLE,
-    WDF_NO_OBJECT_ATTRIBUTES, WDF_OBJECT_ATTRIBUTES, WDF_TIMER_CONFIG, WDFDEVICE, WDFDRIVER,
-    WDFKEY, WDFOBJECT, WDFQUEUE, WDFREQUEST, WDFTIMER, call_unsafe_wdf_function_binding,
+    KEY_READ, KEY_WRITE, NTSTATUS, OB_CALLBACK_REGISTRATION, OB_OPERATION_HANDLE_CREATE,
+    OB_OPERATION_HANDLE_DUPLICATE, OB_OPERATION_REGISTRATION, OB_PRE_OPERATION_INFORMATION,
+    OB_PREOP_CALLBACK_STATUS, PACCESS_TOKEN, PCUNICODE_STRING, PEPROCESS, PETHREAD, PTOKEN_USER,
+    PUNICODE_STRING, PVOID, PsProcessType, PsThreadType, ULONG, UNICODE_STRING, WDF_DRIVER_CONFIG,
+    WDF_IO_QUEUE_CONFIG, WDF_NO_HANDLE, WDF_NO_OBJECT_ATTRIBUTES, WDF_OBJECT_ATTRIBUTES,
+    WDF_TIMER_CONFIG, WDFDEVICE, WDFDRIVER, WDFKEY, WDFOBJECT, WDFQUEUE, WDFREQUEST, WDFTIMER,
+    call_unsafe_wdf_function_binding,
     ntddk::{
         ExFreePool, IoAllocateErrorLogEntry, IoWriteErrorLogEntry, ObRegisterCallbacks,
         ObUnRegisterCallbacks, ObfDereferenceObject, PsGetCurrentProcessId, PsGetProcessId,
@@ -503,13 +503,13 @@ fn register_process_protection() -> Result<(), NTSTATUS> {
     // callback can run until registration succeeds below.
     unsafe {
         OPERATION_REGISTRATIONS[0] = OB_OPERATION_REGISTRATION {
-            ObjectType: *PsProcessType,
+            ObjectType: PsProcessType,
             Operations: OB_OPERATION_HANDLE_CREATE | OB_OPERATION_HANDLE_DUPLICATE,
             PreOperation: Some(pre_operation),
             PostOperation: None,
         };
         OPERATION_REGISTRATIONS[1] = OB_OPERATION_REGISTRATION {
-            ObjectType: *PsThreadType,
+            ObjectType: PsThreadType,
             Operations: OB_OPERATION_HANDLE_CREATE | OB_OPERATION_HANDLE_DUPLICATE,
             PreOperation: Some(pre_operation),
             PostOperation: None,
@@ -542,12 +542,12 @@ fn register_process_protection() -> Result<(), NTSTATUS> {
 /// duration of the call, in the caller's context at `PASSIVE_LEVEL`.
 extern "C" fn pre_operation(
     _context: *mut c_void,
-    operation: OB_OPERATION,
     information: *mut OB_PRE_OPERATION_INFORMATION,
 ) -> OB_PREOP_CALLBACK_STATUS {
     // SAFETY: per the `ObRegisterCallbacks` contract, `information` and its
     // `Parameters` are valid for the duration of this call.
     let info = unsafe { &*information };
+    let operation = info.Operation;
     let registered = PROTECTION.pid();
     if registered == 0 {
         return OB_PREOP_SUCCESS;
@@ -584,7 +584,7 @@ extern "C" fn pre_operation(
     }
     let caller = CallerFacts {
         is_self: handle_to_pid(unsafe { PsGetCurrentProcessId() }) == target_pid,
-        is_kernel_handle: unsafe { info.__bindgen_anon_1.KernelHandle } != 0,
+        is_kernel_handle: unsafe { info.__bindgen_anon_1.Flags } & 1 != 0,
         is_system: caller_is_system(),
     };
     if should_strip(true, caller) {
@@ -651,7 +651,7 @@ fn handle_register_pid(request: WDFREQUEST) {
 fn caller_is_system() -> bool {
     // SAFETY: the callback runs in the caller's context, so the current
     // process is the caller. The token reference is released on every path.
-    let token = unsafe { PsReferencePrimaryToken(unsafe { PsGetCurrentProcess() }) };
+    let token = unsafe { PsReferencePrimaryToken(PsGetCurrentProcess()) };
     if token.is_null() {
         return false;
     }
