@@ -61,20 +61,28 @@ use wdk_alloc::WdkAllocator;
 use wdk_sys::{
     _WDF_DRIVER_INIT_FLAGS, _WDF_EXECUTION_LEVEL, _WDF_IO_QUEUE_DISPATCH_TYPE,
     _WDF_SYNCHRONIZATION_SCOPE, _WDF_TRI_STATE, DRIVER_OBJECT, HANDLE, IO_ERROR_LOG_PACKET,
-    KEY_READ, KEY_WRITE, NTSTATUS, PCUNICODE_STRING, PEPROCESS, PUNICODE_STRING, PVOID, ULONG,
-    UNICODE_STRING, WDF_DRIVER_CONFIG, WDF_IO_QUEUE_CONFIG, WDF_NO_HANDLE,
+    KEY_READ, KEY_WRITE, NTSTATUS, OB_CALLBACK_REGISTRATION, OB_OPERATION,
+    OB_OPERATION_HANDLE_CREATE, OB_OPERATION_HANDLE_DUPLICATE, OB_OPERATION_REGISTRATION,
+    OB_PRE_OPERATION_INFORMATION, OB_PREOP_CALLBACK_STATUS, OB_PREOP_SUCCESS, PACCESS_TOKEN,
+    PCUNICODE_STRING, PEPROCESS, PETHREAD, PTOKEN_USER, PUNICODE_STRING, PVOID, PsProcessType,
+    PsThreadType, ULONG, UNICODE_STRING, WDF_DRIVER_CONFIG, WDF_IO_QUEUE_CONFIG, WDF_NO_HANDLE,
     WDF_NO_OBJECT_ATTRIBUTES, WDF_OBJECT_ATTRIBUTES, WDF_TIMER_CONFIG, WDFDEVICE, WDFDRIVER,
     WDFKEY, WDFOBJECT, WDFQUEUE, WDFREQUEST, WDFTIMER, call_unsafe_wdf_function_binding,
     ntddk::{
-        ExFreePool, IoAllocateErrorLogEntry, IoWriteErrorLogEntry, OB_CALLBACK_REGISTRATION,
-        OB_OPERATION, OB_OPERATION_HANDLE_CREATE, OB_OPERATION_HANDLE_DUPLICATE,
-        OB_OPERATION_REGISTRATION, OB_PRE_OPERATION_INFORMATION, OB_PREOP_CALLBACK_STATUS,
-        OB_PREOP_SUCCESS, ObRegisterCallbacks, ObUnRegisterCallbacks, ObfDereferenceObject,
-        PsGetCurrentProcess, PsGetCurrentProcessId, PsGetProcessId, PsGetProcessImageFileName,
-        PsGetThreadProcessId, PsLookupProcessByProcessId, PsProcessType, PsReferencePrimaryToken,
-        PsThreadType, RtlEqualSid, SeLocateProcessImageName, SeTokenGetUser,
+        ExFreePool, IoAllocateErrorLogEntry, IoWriteErrorLogEntry, ObRegisterCallbacks,
+        ObUnRegisterCallbacks, ObfDereferenceObject, PsGetCurrentProcessId, PsGetProcessId,
+        PsGetThreadProcessId, PsLookupProcessByProcessId, PsReferencePrimaryToken, RtlEqualSid,
+        SeLocateProcessImageName,
     },
 };
+
+// Not in the ntddk.h bindgen output wdk-sys generates, so declared here with
+// their wdm.h signatures. All three are ntoskrnl exports.
+extern "system" {
+    fn PsGetCurrentProcess() -> PEPROCESS;
+    fn PsGetProcessImageFileName(process: PEPROCESS) -> *mut i8;
+    fn SeTokenGetUser(token: PACCESS_TOKEN) -> PTOKEN_USER;
+}
 
 #[global_allocator]
 static GLOBAL_ALLOCATOR: WdkAllocator = WdkAllocator;
@@ -131,8 +139,8 @@ wide!(SYMLINK_NAME, "\\DosDevices\\OpticDrv");
 wide!(REG_TAMPER_EVENTS, "TamperEvents");
 // SYSTEM and Administrators only: the service runs as LocalSystem.
 wide!(DEVICE_SDDL, "D:P(A;;GA;;;SY)(A;;GA;;;BA)");
-/// Altitude for the object callbacks. Unique to this driver; ordering has no
-/// meaning for `ObRegisterCallbacks` (unlike minifilters).
+// Altitude for the object callbacks. Unique to this driver; ordering has no
+// meaning for `ObRegisterCallbacks` (unlike minifilters).
 wide!(OB_ALTITUDE, "1000");
 
 /// Borrows a static UTF-16 buffer as a `UNICODE_STRING`.
@@ -508,7 +516,7 @@ fn register_process_protection() -> Result<(), NTSTATUS> {
         // OB_FLT_REGISTRATION_VERSION.
         Version: 0x0100,
         OperationRegistrationCount: 2,
-        Altitude: unicode_string(OB_ALTITUDE),
+        Altitude: unicode_string(&OB_ALTITUDE),
         RegistrationContext: core::ptr::null_mut(),
         OperationRegistration: core::ptr::addr_of_mut!(OPERATION_REGISTRATIONS).cast(),
     };
@@ -544,7 +552,7 @@ extern "C" fn pre_operation(
     let (target_pid, target_process, mask) = if info.ObjectType == unsafe { PsProcessType } {
         // SAFETY: `Object` is the process being opened, referenced by the
         // handle operation for the duration of this call.
-        let process = info.Object.cast::<wdk_sys::EPROCESS>();
+        let process = info.Object as PEPROCESS;
         (
             handle_to_pid(unsafe { PsGetProcessId(process) }),
             Some(process),
@@ -552,7 +560,7 @@ extern "C" fn pre_operation(
         )
     } else if info.ObjectType == unsafe { PsThreadType } {
         // SAFETY: `Object` is the thread being opened.
-        let thread = info.Object.cast::<wdk_sys::ETHREAD>();
+        let thread = info.Object as PETHREAD;
         (
             handle_to_pid(unsafe { PsGetThreadProcessId(thread) }),
             None,
@@ -577,12 +585,15 @@ extern "C" fn pre_operation(
         is_system: caller_is_system(),
     };
     if should_strip(true, caller) {
-        // SAFETY: `Parameters` is valid alongside `information` (above).
-        let parameters = unsafe { &mut *info.Parameters };
-        if operation == OB_OPERATION_HANDLE_CREATE {
-            parameters.CreateHandleInformation.DesiredAccess &= !mask;
-        } else if operation == OB_OPERATION_HANDLE_DUPLICATE {
-            parameters.DuplicateHandleInformation.DesiredAccess &= !mask;
+        // SAFETY: `Parameters` is valid alongside `information` (above), and
+        // union field access is unsafe by definition.
+        unsafe {
+            let parameters = &mut *info.Parameters;
+            if operation == OB_OPERATION_HANDLE_CREATE {
+                parameters.CreateHandleInformation.DesiredAccess &= !mask;
+            } else if operation == OB_OPERATION_HANDLE_DUPLICATE {
+                parameters.DuplicateHandleInformation.DesiredAccess &= !mask;
+            }
         }
     }
     OB_PREOP_SUCCESS
@@ -645,7 +656,7 @@ fn caller_is_system() -> bool {
     // a pointer owned by the token, valid while the reference is held.
     let user = unsafe { SeTokenGetUser(token) };
     let is_system = !user.is_null()
-        && unsafe { RtlEqualSid((*user).User.Sid, LOCAL_SYSTEM_SID.as_ptr().cast()) } != 0;
+        && unsafe { RtlEqualSid((*user).User.Sid, LOCAL_SYSTEM_SID.as_ptr().cast_mut()) } != 0;
     // SAFETY: balances the reference from `PsReferencePrimaryToken`.
     unsafe {
         ObfDereferenceObject(token.cast());
