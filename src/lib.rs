@@ -63,9 +63,9 @@ use wdk_sys::{
     _WDF_SYNCHRONIZATION_SCOPE, _WDF_TRI_STATE, DRIVER_OBJECT, HANDLE, IO_ERROR_LOG_PACKET,
     KEY_READ, KEY_WRITE, NTSTATUS, OB_CALLBACK_REGISTRATION, OB_OPERATION,
     OB_OPERATION_HANDLE_CREATE, OB_OPERATION_HANDLE_DUPLICATE, OB_OPERATION_REGISTRATION,
-    OB_PRE_OPERATION_INFORMATION, OB_PREOP_CALLBACK_STATUS, OB_PREOP_SUCCESS, PACCESS_TOKEN,
-    PCUNICODE_STRING, PEPROCESS, PETHREAD, PTOKEN_USER, PUNICODE_STRING, PVOID, PsProcessType,
-    PsThreadType, ULONG, UNICODE_STRING, WDF_DRIVER_CONFIG, WDF_IO_QUEUE_CONFIG, WDF_NO_HANDLE,
+    OB_PRE_OPERATION_INFORMATION, OB_PREOP_CALLBACK_STATUS, PACCESS_TOKEN, PCUNICODE_STRING,
+    PEPROCESS, PETHREAD, PTOKEN_USER, PUNICODE_STRING, PVOID, PsProcessType, PsThreadType, ULONG,
+    UNICODE_STRING, WDF_DRIVER_CONFIG, WDF_IO_QUEUE_CONFIG, WDF_NO_HANDLE,
     WDF_NO_OBJECT_ATTRIBUTES, WDF_OBJECT_ATTRIBUTES, WDF_TIMER_CONFIG, WDFDEVICE, WDFDRIVER,
     WDFKEY, WDFOBJECT, WDFQUEUE, WDFREQUEST, WDFTIMER, call_unsafe_wdf_function_binding,
     ntddk::{
@@ -78,7 +78,7 @@ use wdk_sys::{
 
 // Not in the ntddk.h bindgen output wdk-sys generates, so declared here with
 // their wdm.h signatures. All three are ntoskrnl exports.
-extern "system" {
+unsafe extern "system" {
     fn PsGetCurrentProcess() -> PEPROCESS;
     fn PsGetProcessImageFileName(process: PEPROCESS) -> *mut i8;
     fn SeTokenGetUser(token: PACCESS_TOKEN) -> PTOKEN_USER;
@@ -117,6 +117,9 @@ const STATUS_INVALID_DEVICE_REQUEST: NTSTATUS = -1_073_741_808;
 const STATUS_ACCESS_DENIED: NTSTATUS = -1_073_741_790;
 /// `FILE_DEVICE_SECURE_OPEN`.
 const FILE_DEVICE_SECURE_OPEN: ULONG = 0x0000_0100;
+/// `OB_PREOP_SUCCESS` (wdm.h): the pre-operation callback completed normally.
+/// Not exported by the generated bindings, hence declared here.
+const OB_PREOP_SUCCESS: OB_PREOP_CALLBACK_STATUS = 0;
 
 /// Driver-specific event code logged when the service goes unreachable.
 /// Visible in Event Viewer under the `opticdrv` source.
@@ -479,14 +482,14 @@ static mut OPERATION_REGISTRATIONS: [OB_OPERATION_REGISTRATION; 2] = [
     OB_OPERATION_REGISTRATION {
         ObjectType: core::ptr::null_mut(),
         Operations: 0,
-        PreOperationCallback: None,
-        PostOperationCallback: None,
+        PreOperation: None,
+        PostOperation: None,
     },
     OB_OPERATION_REGISTRATION {
         ObjectType: core::ptr::null_mut(),
         Operations: 0,
-        PreOperationCallback: None,
-        PostOperationCallback: None,
+        PreOperation: None,
+        PostOperation: None,
     },
 ];
 
@@ -500,16 +503,16 @@ fn register_process_protection() -> Result<(), NTSTATUS> {
     // callback can run until registration succeeds below.
     unsafe {
         OPERATION_REGISTRATIONS[0] = OB_OPERATION_REGISTRATION {
-            ObjectType: PsProcessType,
+            ObjectType: *PsProcessType,
             Operations: OB_OPERATION_HANDLE_CREATE | OB_OPERATION_HANDLE_DUPLICATE,
-            PreOperationCallback: Some(pre_operation),
-            PostOperationCallback: None,
+            PreOperation: Some(pre_operation),
+            PostOperation: None,
         };
         OPERATION_REGISTRATIONS[1] = OB_OPERATION_REGISTRATION {
-            ObjectType: PsThreadType,
+            ObjectType: *PsThreadType,
             Operations: OB_OPERATION_HANDLE_CREATE | OB_OPERATION_HANDLE_DUPLICATE,
-            PreOperationCallback: Some(pre_operation),
-            PostOperationCallback: None,
+            PreOperation: Some(pre_operation),
+            PostOperation: None,
         };
     }
     let mut registration = OB_CALLBACK_REGISTRATION {
@@ -549,7 +552,7 @@ extern "C" fn pre_operation(
     if registered == 0 {
         return OB_PREOP_SUCCESS;
     }
-    let (target_pid, target_process, mask) = if info.ObjectType == unsafe { PsProcessType } {
+    let (target_pid, target_process, mask) = if info.ObjectType == unsafe { *PsProcessType } {
         // SAFETY: `Object` is the process being opened, referenced by the
         // handle operation for the duration of this call.
         let process = info.Object as PEPROCESS;
@@ -558,7 +561,7 @@ extern "C" fn pre_operation(
             Some(process),
             PROCESS_ACCESS_TO_STRIP,
         )
-    } else if info.ObjectType == unsafe { PsThreadType } {
+    } else if info.ObjectType == unsafe { *PsThreadType } {
         // SAFETY: `Object` is the thread being opened.
         let thread = info.Object as PETHREAD;
         (
@@ -581,7 +584,7 @@ extern "C" fn pre_operation(
     }
     let caller = CallerFacts {
         is_self: handle_to_pid(unsafe { PsGetCurrentProcessId() }) == target_pid,
-        is_kernel_handle: info.KernelHandle != 0,
+        is_kernel_handle: unsafe { info.__bindgen_anon_1.KernelHandle } != 0,
         is_system: caller_is_system(),
     };
     if should_strip(true, caller) {
@@ -656,7 +659,12 @@ fn caller_is_system() -> bool {
     // a pointer owned by the token, valid while the reference is held.
     let user = unsafe { SeTokenGetUser(token) };
     let is_system = !user.is_null()
-        && unsafe { RtlEqualSid((*user).User.Sid, LOCAL_SYSTEM_SID.as_ptr().cast_mut()) } != 0;
+        && unsafe {
+            RtlEqualSid(
+                (*user).User.Sid,
+                LOCAL_SYSTEM_SID.as_ptr().cast_mut().cast::<c_void>(),
+            )
+        } != 0;
     // SAFETY: balances the reference from `PsReferencePrimaryToken`.
     unsafe {
         ObfDereferenceObject(token.cast());
