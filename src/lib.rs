@@ -499,17 +499,24 @@ static mut OPERATION_REGISTRATIONS: [OB_OPERATION_REGISTRATION; 2] = [
 /// Postcondition on `Ok`: callbacks are live and the handle is stashed for
 /// unregistration at unload.
 fn register_process_protection() -> Result<(), NTSTATUS> {
+    // SAFETY: `PsProcessType` is a kernel-owned static.
+    let process_type = unsafe { PsProcessType };
+    // SAFETY: `PsThreadType` is a kernel-owned static.
+    let thread_type = unsafe { PsThreadType };
     // SAFETY: written once at entry, before `ObRegisterCallbacks`; no
     // callback can run until registration succeeds below.
     unsafe {
         OPERATION_REGISTRATIONS[0] = OB_OPERATION_REGISTRATION {
-            ObjectType: PsProcessType,
+            ObjectType: process_type,
             Operations: OB_OPERATION_HANDLE_CREATE | OB_OPERATION_HANDLE_DUPLICATE,
             PreOperation: Some(pre_operation),
             PostOperation: None,
         };
+    }
+    // SAFETY: same static, second entry.
+    unsafe {
         OPERATION_REGISTRATIONS[1] = OB_OPERATION_REGISTRATION {
-            ObjectType: PsThreadType,
+            ObjectType: thread_type,
             Operations: OB_OPERATION_HANDLE_CREATE | OB_OPERATION_HANDLE_DUPLICATE,
             PreOperation: Some(pre_operation),
             PostOperation: None,
@@ -552,23 +559,21 @@ extern "C" fn pre_operation(
     if registered == 0 {
         return OB_PREOP_SUCCESS;
     }
-    let (target_pid, target_process, mask) = if info.ObjectType == unsafe { *PsProcessType } {
+    // SAFETY: `PsProcessType` is a kernel-owned static.
+    let process_type = unsafe { *PsProcessType };
+    // SAFETY: `PsThreadType` is a kernel-owned static.
+    let thread_type = unsafe { *PsThreadType };
+    let (target_pid, target_process, mask) = if info.ObjectType == process_type {
+        let process = info.Object as PEPROCESS;
         // SAFETY: `Object` is the process being opened, referenced by the
         // handle operation for the duration of this call.
-        let process = info.Object as PEPROCESS;
-        (
-            handle_to_pid(unsafe { PsGetProcessId(process) }),
-            Some(process),
-            PROCESS_ACCESS_TO_STRIP,
-        )
-    } else if info.ObjectType == unsafe { *PsThreadType } {
-        // SAFETY: `Object` is the thread being opened.
+        let pid = handle_to_pid(unsafe { PsGetProcessId(process) });
+        (pid, Some(process), PROCESS_ACCESS_TO_STRIP)
+    } else if info.ObjectType == thread_type {
         let thread = info.Object as PETHREAD;
-        (
-            handle_to_pid(unsafe { PsGetThreadProcessId(thread) }),
-            None,
-            THREAD_ACCESS_TO_STRIP,
-        )
+        // SAFETY: `Object` is the thread being opened.
+        let pid = handle_to_pid(unsafe { PsGetThreadProcessId(thread) });
+        (pid, None, THREAD_ACCESS_TO_STRIP)
     } else {
         return OB_PREOP_SUCCESS;
     };
@@ -582,20 +587,31 @@ extern "C" fn pre_operation(
     if !PROTECTION.is_protected(target_pid, name_matches) {
         return OB_PREOP_SUCCESS;
     }
+    // SAFETY: the callback runs in the caller's context.
+    let current_pid = handle_to_pid(unsafe { PsGetCurrentProcessId() });
+    // SAFETY: `Flags` is the union's plain-data member; bit 0 is `KernelHandle`.
+    let is_kernel_handle = unsafe { info.__bindgen_anon_1.Flags } & 1 != 0;
     let caller = CallerFacts {
-        is_self: handle_to_pid(unsafe { PsGetCurrentProcessId() }) == target_pid,
-        is_kernel_handle: unsafe { info.__bindgen_anon_1.Flags } & 1 != 0,
+        is_self: current_pid == target_pid,
+        is_kernel_handle,
         is_system: caller_is_system(),
     };
     if should_strip(true, caller) {
-        // SAFETY: `Parameters` is valid alongside `information` (above), and
-        // union field access is unsafe by definition.
-        unsafe {
-            let parameters = &mut *info.Parameters;
-            if operation == OB_OPERATION_HANDLE_CREATE {
-                parameters.CreateHandleInformation.DesiredAccess &= !mask;
-            } else if operation == OB_OPERATION_HANDLE_DUPLICATE {
-                parameters.DuplicateHandleInformation.DesiredAccess &= !mask;
+        // SAFETY: `Parameters` is valid alongside `information` (above).
+        let parameters = unsafe { &mut *info.Parameters };
+        if operation == OB_OPERATION_HANDLE_CREATE {
+            // SAFETY: union field access; `Parameters` valid per contract.
+            let desired = unsafe { parameters.CreateHandleInformation.DesiredAccess };
+            // SAFETY: same field, write-back of the stripped mask.
+            unsafe {
+                parameters.CreateHandleInformation.DesiredAccess = desired & !mask;
+            }
+        } else if operation == OB_OPERATION_HANDLE_DUPLICATE {
+            // SAFETY: union field access; `Parameters` valid per contract.
+            let desired = unsafe { parameters.DuplicateHandleInformation.DesiredAccess };
+            // SAFETY: same field, write-back of the stripped mask.
+            unsafe {
+                parameters.DuplicateHandleInformation.DesiredAccess = desired & !mask;
             }
         }
     }
@@ -650,21 +666,33 @@ fn handle_register_pid(request: WDFREQUEST) {
 /// Windows can still stop the service and shut down.
 fn caller_is_system() -> bool {
     // SAFETY: the callback runs in the caller's context, so the current
-    // process is the caller. The token reference is released on every path.
-    let token = unsafe { PsReferencePrimaryToken(PsGetCurrentProcess()) };
+    // process is the caller.
+    let current = unsafe { PsGetCurrentProcess() };
+    // SAFETY: `current` is the caller process; the token reference is
+    // released on every path below.
+    let token = unsafe { PsReferencePrimaryToken(current) };
     if token.is_null() {
         return false;
     }
     // SAFETY: `token` is a referenced primary token; `SeTokenGetUser` returns
     // a pointer owned by the token, valid while the reference is held.
     let user = unsafe { SeTokenGetUser(token) };
-    let is_system = !user.is_null()
-        && unsafe {
-            RtlEqualSid(
-                (*user).User.Sid,
-                LOCAL_SYSTEM_SID.as_ptr().cast_mut().cast::<c_void>(),
-            )
-        } != 0;
+    if user.is_null() {
+        // SAFETY: balances the reference from `PsReferencePrimaryToken`.
+        unsafe {
+            ObfDereferenceObject(token.cast());
+        }
+        return false;
+    }
+    // SAFETY: `user` points into the token referenced above.
+    let user_sid = unsafe { (*user).User.Sid };
+    // SAFETY: both SIDs are valid: the token-owned one and the static above.
+    let is_system = unsafe {
+        RtlEqualSid(
+            user_sid,
+            LOCAL_SYSTEM_SID.as_ptr().cast_mut().cast::<c_void>(),
+        )
+    } != 0;
     // SAFETY: balances the reference from `PsReferencePrimaryToken`.
     unsafe {
         ObfDereferenceObject(token.cast());
@@ -678,24 +706,29 @@ fn caller_is_system() -> bool {
 /// call. The EPROCESS image name is a NUL-terminated ANSI string of at most
 /// 15 bytes, so the terminator check rejects longer names sharing the prefix.
 fn image_name_is_service(process: PEPROCESS) -> bool {
+    const EXPECTED: &[u8] = b"optic.exe";
     // SAFETY: `process` is referenced (see contract); the returned pointer
     // borrows the EPROCESS image-name field.
     let name = unsafe { PsGetProcessImageFileName(process) };
     if name.is_null() {
         return false;
     }
-    const EXPECTED: &[u8] = b"optic.exe";
     for (index, &expected) in EXPECTED.iter().enumerate() {
         // SAFETY: the image-name field is NUL-terminated within its bounds;
         // `index` stays within the expected name's length.
-        let actual = u8::try_from(unsafe { *name.add(index) }).unwrap_or(0);
+        let byte_ptr = unsafe { name.add(index) };
+        // SAFETY: `byte_ptr` points into the NUL-terminated field (above).
+        let actual = u8::try_from(unsafe { *byte_ptr }).unwrap_or(0);
         if actual.to_ascii_lowercase() != expected {
             return false;
         }
     }
     // SAFETY: same NUL-terminated field; the byte after the expected name
     // must be the terminator.
-    unsafe { *name.add(EXPECTED.len()) == 0 }
+    let terminator_ptr = unsafe { name.add(EXPECTED.len()) };
+    // SAFETY: `terminator_ptr` points into the field (above).
+    let terminator = unsafe { *terminator_ptr };
+    terminator == 0
 }
 
 /// True when the process with `pid` is the service image. Used for thread
